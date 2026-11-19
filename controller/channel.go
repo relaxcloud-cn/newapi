@@ -48,6 +48,13 @@ type OpenAIModel struct {
 	} `json:"permission"`
 	Root   string `json:"root"`
 	Parent string `json:"parent"`
+
+	// Optional capability limits; upstreams encode them as numbers or strings.
+	// MaxModelLen is the vLLM spelling of the context length.
+	ContextLength   any `json:"context_length,omitempty"`
+	ContextWindow   any `json:"context_window,omitempty"`
+	MaxOutputTokens any `json:"max_output_tokens,omitempty"`
+	MaxModelLen     any `json:"max_model_len,omitempty"`
 }
 
 type OpenAIModelsResponse struct {
@@ -331,11 +338,12 @@ func FetchUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	ids, err := fetchChannelUpstreamModelIDs(channel)
+	ids, contextMetadata, err := fetchChannelUpstreamModels(channel)
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
+	recordChannelModelContexts(channel, contextMetadata)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -824,6 +832,9 @@ func AddChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	for i := range channels {
+		refreshSavedChannelModelContext(channels[i].Id, nil)
+	}
 	createAudit := map[string]any{
 		"name":  addChannelRequest.Channel.Name,
 		"type":  addChannelRequest.Channel.Type,
@@ -1227,6 +1238,7 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
+	refreshSavedChannelModelContext(channel.Id, originChannel)
 	if proxyChanged {
 		service.InvalidateProxyClient(originProxy)
 	}

@@ -266,9 +266,19 @@ func ListModels(c *gin.Context, modelType int) {
 	if len(ownerGroups) > 0 {
 		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
 	}
+	contextByModel, err := model.GetModelContextMetadataForGroups(userModelNames, ownerGroups)
+	if err != nil {
+		common.SysLog(common.LogText("GetModelContextMetadataForGroups error: %v", err))
+	}
 	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
 	for _, modelName := range userModelNames {
-		userOpenAiModels = append(userOpenAiModels, buildOpenAIModel(modelName, ownerByModel))
+		oaiModel := buildOpenAIModel(modelName, ownerByModel)
+		if limits, ok := contextByModel[modelName]; ok {
+			oaiModel.ContextLength = limits.ContextLength
+			oaiModel.ContextWindow = limits.ContextWindow
+			oaiModel.MaxOutputTokens = limits.MaxOutputTokens
+		}
+		userOpenAiModels = append(userOpenAiModels, oaiModel)
 	}
 
 	switch modelType {

@@ -3,10 +3,14 @@ package controller
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -59,7 +63,7 @@ func TestParseOpenAIModelIDsStrictResponseContract(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			models, err := parseOpenAIModelIDs([]byte(test.body))
+			models, _, err := parseOpenAIModelList([]byte(test.body))
 			if test.wantError != "" {
 				require.ErrorContains(t, err, test.wantError)
 				require.Nil(t, models)
@@ -610,4 +614,275 @@ func TestDetectAllChannelUpstreamModelUpdatesRejectsExistingActiveTask(t *testin
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "A model update task is already running or queued")
+}
+
+func TestCollectOpenAIModelContextMetadata(t *testing.T) {
+	body := `{"data":[
+		{"id":"gpt-explicit","context_length":128000,"max_output_tokens":16384},
+		{"id":"vllm-model","max_model_len":32768},
+		{"id":"window-only","context_window":"200000"},
+		{"id":"both","context_length":100000,"max_model_len":50000,"context_window":120000},
+		{"id":"invalid","context_length":-1,"max_output_tokens":1.5,"context_window":"abc"},
+		{"id":"dup","context_length":64000,"max_output_tokens":4096},
+		{"id":"dup","context_length":32000,"max_output_tokens":8192},
+		{"id":"plain"}
+	]}`
+	ids, metadata, err := parseOpenAIModelList([]byte(body))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"gpt-explicit", "vllm-model", "window-only", "both", "invalid", "dup", "plain"}, ids)
+	assert.Equal(t, map[string]model.ModelContextMetadata{
+		"gpt-explicit": {ContextLength: 128000, ContextWindow: 128000, MaxOutputTokens: 16384},
+		"vllm-model":   {ContextLength: 32768, ContextWindow: 32768},
+		"window-only":  {ContextLength: 200000, ContextWindow: 200000},
+		"both":         {ContextLength: 100000, ContextWindow: 120000},
+		"dup":          {ContextLength: 32000, ContextWindow: 32000, MaxOutputTokens: 4096},
+	}, metadata)
+}
+
+func TestCollectOpenAIModelContextMetadataNormalizesGeminiNames(t *testing.T) {
+	metadata := collectOpenAIModelContextMetadata([]OpenAIModel{
+		{ID: "models/gemini-2.5-pro", ContextLength: float64(1048576), MaxOutputTokens: float64(65536)},
+	}, constant.ChannelTypeGemini)
+	assert.Equal(t, map[string]model.ModelContextMetadata{
+		"gemini-2.5-pro": {ContextLength: 1048576, ContextWindow: 1048576, MaxOutputTokens: 65536},
+	}, metadata)
+}
+
+func TestFetchChannelUpstreamModelsReturnsVLLMMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/models", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"object":"list","data":[{"id":"qwen3","object":"model","max_model_len":40960}]}`))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	baseURL := server.URL
+	ids, metadata, err := fetchChannelUpstreamModels(&model.Channel{
+		Type:    constant.ChannelTypeOpenAI,
+		Key:     "vllm-key",
+		BaseURL: &baseURL,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"qwen3"}, ids)
+	assert.Equal(t, map[string]model.ModelContextMetadata{
+		"qwen3": {ContextLength: 40960, ContextWindow: 40960},
+	}, metadata)
+}
+
+func TestScopeChannelModelContextsUsesMappedUpstreamLimits(t *testing.T) {
+	mapping := `{"alias":"upstream-a","chain":"alias","shadowed":"upstream-b","loop-a":"loop-b","loop-b":"loop-a","self":"self"}`
+	channel := &model.Channel{ModelMapping: &mapping}
+	upstream := map[string]model.ModelContextMetadata{
+		"upstream-a": {ContextLength: 32768, ContextWindow: 32768, MaxOutputTokens: 4096},
+		// An upstream model named like a mapped alias must not leak into it.
+		"shadowed": {ContextLength: 999999, ContextWindow: 999999},
+		"loop-a":   {ContextLength: 1000, ContextWindow: 1000},
+		"self":     {ContextLength: 2048, ContextWindow: 2048},
+	}
+
+	scoped := scopeChannelModelContexts(channel, upstream)
+
+	assert.Equal(t, map[string]model.ModelContextMetadata{
+		"upstream-a": {ContextLength: 32768, ContextWindow: 32768, MaxOutputTokens: 4096},
+		"alias":      {ContextLength: 32768, ContextWindow: 32768, MaxOutputTokens: 4096},
+		"chain":      {ContextLength: 32768, ContextWindow: 32768, MaxOutputTokens: 4096},
+		"self":       {ContextLength: 2048, ContextWindow: 2048},
+	}, scoped)
+}
+
+func TestChannelModelProbesInvalidatedByEdit(t *testing.T) {
+	baseURL, otherURL := "https://a.example", "https://b.example"
+	mapping := `{"alias":"up-1"}`
+	remapped := `{"alias":"up-2"}`
+	previous := &model.Channel{Type: constant.ChannelTypeOpenAI, BaseURL: &baseURL, Models: "alias,plain,dropped", ModelMapping: &mapping}
+	tests := []struct {
+		name        string
+		current     model.Channel
+		wantStale   []string
+		wantRouting bool
+	}{
+		{name: "unrelated edit", current: model.Channel{Type: constant.ChannelTypeOpenAI, BaseURL: &baseURL, Models: "dropped,plain,alias", ModelMapping: &mapping, Key: "new-key"}, wantStale: []string{}},
+		{name: "added model only", current: model.Channel{Type: constant.ChannelTypeOpenAI, BaseURL: &baseURL, Models: "alias,plain,dropped,new", ModelMapping: &mapping}, wantStale: []string{}, wantRouting: true},
+		{name: "removed and remapped", current: model.Channel{Type: constant.ChannelTypeOpenAI, BaseURL: &baseURL, Models: "alias,plain", ModelMapping: &remapped}, wantStale: []string{"alias", "dropped"}, wantRouting: true},
+		{name: "endpoint changed", current: model.Channel{Type: constant.ChannelTypeOpenAI, BaseURL: &otherURL, Models: "alias,plain,dropped", ModelMapping: &mapping}, wantStale: []string{"alias", "dropped", "plain"}, wantRouting: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			stale, routingChanged := channelModelProbesInvalidatedByEdit(previous, &test.current)
+			assert.ElementsMatch(t, test.wantStale, stale)
+			assert.Equal(t, test.wantRouting, routingChanged)
+		})
+	}
+}
+
+func TestModelContextProbeSharedByAliasesOfOneUpstreamModel(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.ChannelModelContext{}))
+
+	var mu sync.Mutex
+	requests := make(map[string]int)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Model     string `json:"model"`
+			MaxTokens int    `json:"max_tokens"`
+		}
+		assert.NoError(t, common.DecodeJson(r.Body, &request))
+		mu.Lock()
+		requests[request.Model]++
+		mu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		if request.MaxTokens == 1 {
+			_, _ = w.Write([]byte(`{"error":{"message":"This model's maximum context length is 32768 tokens."}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"error":{"message":"This model supports at most 4096 completion tokens."}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	baseURL := server.URL
+	mapping := `{"alias-a":"up-x","alias-b":"up-x"}`
+	channel := &model.Channel{Id: 931, Type: constant.ChannelTypeOpenAI, Key: "key", Status: common.ChannelStatusEnabled, BaseURL: &baseURL, Models: "alias-a,alias-b,direct", ModelMapping: &mapping}
+	require.NoError(t, db.Create(channel).Error)
+
+	probesSettled := func() bool {
+		probed, err := model.GetChannelProbeModelNames(channel.Id)
+		if err != nil {
+			return false
+		}
+		modelContextProbesInFlight.Lock()
+		defer modelContextProbesInFlight.Unlock()
+		return len(probed) == 3 && len(modelContextProbesInFlight.keys) == 0
+	}
+	scheduleChannelModelContextProbes(channel)
+	require.Eventually(t, probesSettled, 10*time.Second, 10*time.Millisecond)
+	// A later save or refresh finds every model probed and sends nothing.
+	scheduleChannelModelContextProbes(channel)
+	require.Eventually(t, probesSettled, 10*time.Second, 10*time.Millisecond)
+
+	mu.Lock()
+	assert.Equal(t, map[string]int{"up-x": 2, "direct": 2}, requests)
+	mu.Unlock()
+	contexts, err := model.GetChannelModelContexts(channel.Id)
+	require.NoError(t, err)
+	want := model.ModelContextMetadata{ContextLength: 32768, ContextWindow: 32768, MaxOutputTokens: 4096}
+	assert.Equal(t, map[string]model.ModelContextMetadata{"alias-a": want, "alias-b": want, "direct": want}, contexts)
+}
+
+func TestParseContextLimitErrorTrustsOnlyExplicitLimits(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   int
+	}{
+		{
+			name:   "openai and vllm",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"message":"This model's maximum context length is 32768 tokens. However, you requested 131073 tokens (131072 in the messages, 1 in the completion)."}}`,
+			want:   32768,
+		},
+		{
+			name:   "anthropic",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"message":"prompt is too long: 131080 tokens > 100,000 maximum"}}`,
+			want:   100000,
+		},
+		{name: "accepted request", status: http.StatusOK, body: `{"usage":{"prompt_tokens":131072}}`, want: 0},
+		{name: "unrelated error", status: http.StatusTooManyRequests, body: `{"error":{"message":"rate limit 60 per minute"}}`, want: 0},
+		{name: "no limit stated", status: http.StatusRequestEntityTooLarge, body: `request too large`, want: 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, parseContextLimitError(test.status, []byte(test.body)))
+		})
+	}
+}
+
+func TestProbeContextModelLimitWithoutStatedLimit(t *testing.T) {
+	tests := []struct {
+		name       string
+		window     int // rejects prompts above this without stating a limit
+		truncateAt int // silently truncates prompts above this instead
+		wantMin    int
+		wantMax    int
+	}{
+		{name: "bisects below an unexplained rejection", window: 393216, wantMin: 393216 - contextLengthProbeResolution, wantMax: 393216},
+		{name: "silent truncation cannot inflate the bound", truncateAt: 200000, wantMin: 200000, wantMax: 200000},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					Messages []struct {
+						Content string `json:"content"`
+					} `json:"messages"`
+				}
+				require.NoError(t, common.DecodeJson(r.Body, &request))
+				promptTokens := strings.Count(request.Messages[0].Content, " x") + 8
+				if test.window > 0 && promptTokens+1 > test.window {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":{"message":"input is too long"}}`))
+					return
+				}
+				if test.truncateAt > 0 {
+					promptTokens = min(promptTokens, test.truncateAt)
+				}
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"usage":{"prompt_tokens":%d,"completion_tokens":1}}`, promptTokens)))
+			}))
+			t.Cleanup(server.Close)
+
+			baseURL := server.URL
+			limit, err := probeContextModelLimit(&model.Channel{Type: constant.ChannelTypeOpenAI, Key: "key", BaseURL: &baseURL}, "model-a")
+			require.NoError(t, err)
+			assert.GreaterOrEqual(t, limit, test.wantMin)
+			assert.LessOrEqual(t, limit, test.wantMax)
+		})
+	}
+}
+
+func TestParseMaxOutputLimitErrorTrustsOnlyExplicitLimits(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   int
+	}{
+		{
+			name:   "openai",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"message":"max_tokens is too large: 1000000. This model supports at most 16384 completion tokens, whereas you provided 1000000."}}`,
+			want:   16384,
+		},
+		{
+			name:   "anthropic",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"message":"max_tokens: 1000000 > 64000, which is the maximum allowed number of output tokens for claude-sonnet"}}`,
+			want:   64000,
+		},
+		{
+			name:   "deepseek range",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"message":"Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"}}`,
+			want:   8192,
+		},
+		{
+			name:   "requested value echoed only",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"message":"max_output_tokens: 1000000 is invalid"}}`,
+			want:   0,
+		},
+		{
+			name:   "vllm context error is not an output limit",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"message":"'max_tokens' or 'max_completion_tokens' is too large: 1000000. This model's maximum context length is 32768 tokens and your request has 12 input tokens (1000000 > 32768 - 12)."}}`,
+			want:   0,
+		},
+		{name: "accepted request", status: http.StatusOK, body: `{"usage":{"completion_tokens":3}}`, want: 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, parseMaxOutputLimitError(test.status, []byte(test.body)))
+		})
+	}
 }

@@ -1,14 +1,17 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -240,10 +243,11 @@ func collectPendingUpstreamModelChangesFromModels(
 }
 
 func collectPendingUpstreamModelChanges(channel *model.Channel, settings dto.ChannelOtherSettings) (pendingAddModels []string, pendingRemoveModels []string, err error) {
-	upstreamModels, err := fetchChannelUpstreamModelIDs(channel)
+	upstreamModels, contextMetadata, err := fetchChannelUpstreamModels(channel)
 	if err != nil {
 		return nil, nil, err
 	}
+	recordChannelModelContexts(channel, contextMetadata)
 	pendingAddModels, pendingRemoveModels = collectPendingUpstreamModelChangesFromModels(
 		channel.GetModels(),
 		upstreamModels,
@@ -264,23 +268,596 @@ func getUpstreamModelUpdateMinCheckIntervalSeconds() int64 {
 	return interval
 }
 
-func parseOpenAIModelIDs(body []byte) ([]string, error) {
+// parseOpenAIModelList applies the strict OpenAI model-list contract and also
+// returns capability metadata keyed by upstream model ID.
+func parseOpenAIModelList(body []byte) ([]string, map[string]model.ModelContextMetadata, error) {
 	var result struct {
 		Data *[]OpenAIModel `json:"data"`
 	}
 	if err := common.Unmarshal(body, &result); err != nil {
-		return nil, fmt.Errorf("invalid OpenAI Models response: %w", err)
+		return nil, nil, fmt.Errorf("invalid OpenAI Models response: %w", err)
 	}
 	if result.Data == nil {
-		return nil, fmt.Errorf("invalid OpenAI Models response: data is required")
+		return nil, nil, fmt.Errorf("invalid OpenAI Models response: data is required")
 	}
 	ids := normalizeModelNames(lo.Map(*result.Data, func(item OpenAIModel, _ int) string {
 		return item.ID
 	}))
 	if len(ids) == 0 {
-		return nil, fmt.Errorf("OpenAI Models response contains no valid model IDs")
+		return nil, nil, fmt.Errorf("OpenAI Models response contains no valid model IDs")
 	}
-	return ids, nil
+	return ids, collectOpenAIModelContextMetadata(*result.Data, 0), nil
+}
+
+// upstreamListedModelName normalizes a listed model ID the same way for IDs
+// and metadata keys; Gemini lists models as "models/<name>".
+func upstreamListedModelName(id string, channelType int) string {
+	id = strings.TrimSpace(id)
+	if channelType == constant.ChannelTypeGemini {
+		id = strings.TrimPrefix(id, "models/")
+	}
+	return id
+}
+
+// collectOpenAIModelContextMetadata reads the optional context_length,
+// context_window and max_output_tokens fields of a model listing, falling back
+// to vLLM's max_model_len for the context length. Duplicate IDs keep the
+// smallest reported value per field.
+func collectOpenAIModelContextMetadata(items []OpenAIModel, channelType int) map[string]model.ModelContextMetadata {
+	metadata := make(map[string]model.ModelContextMetadata)
+	for _, item := range items {
+		name := upstreamListedModelName(item.ID, channelType)
+		if name == "" {
+			continue
+		}
+		contextLength := parseModelLimit(item.ContextLength)
+		if contextLength == 0 {
+			contextLength = parseModelLimit(item.MaxModelLen)
+		}
+		values := model.ModelContextMetadata{
+			ContextLength:   contextLength,
+			ContextWindow:   parseModelLimit(item.ContextWindow),
+			MaxOutputTokens: parseModelLimit(item.MaxOutputTokens),
+		}.Normalized()
+		if values.IsEmpty() {
+			continue
+		}
+		if existing, ok := metadata[name]; ok {
+			values = model.ModelContextMetadata{
+				ContextLength:   minPositiveLimit(existing.ContextLength, values.ContextLength),
+				ContextWindow:   minPositiveLimit(existing.ContextWindow, values.ContextWindow),
+				MaxOutputTokens: minPositiveLimit(existing.MaxOutputTokens, values.MaxOutputTokens),
+			}
+		}
+		metadata[name] = values
+	}
+	return metadata
+}
+
+func minPositiveLimit(a, b int) int {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	return min(a, b)
+}
+
+// parseModelLimit accepts a positive whole token count encoded as a JSON
+// number or numeric string; anything else is treated as unknown.
+func parseModelLimit(value any) int {
+	var parsed float64
+	switch v := value.(type) {
+	case float64:
+		parsed = v
+	case int:
+		parsed = float64(v)
+	case int64:
+		parsed = float64(v)
+	case interface{ Float64() (float64, error) }:
+		// json.Number when the active codec decodes numbers lazily.
+		number, err := v.Float64()
+		if err != nil {
+			return 0
+		}
+		parsed = number
+	case string:
+		number, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return 0
+		}
+		parsed = float64(number)
+	default:
+		return 0
+	}
+	if parsed <= 0 || parsed > math.MaxInt32 || parsed != math.Trunc(parsed) {
+		return 0
+	}
+	return int(parsed)
+}
+
+// resolveChannelModelMapping follows a channel's model-mapping chain the way
+// the relay does and returns the upstream model name, or "" on a cycle.
+func resolveChannelModelMapping(mapping map[string]string, modelName string) string {
+	visited := map[string]bool{modelName: true}
+	current := modelName
+	for {
+		target, ok := mapping[current]
+		if !ok || target == "" || target == current {
+			return current
+		}
+		if visited[target] {
+			return ""
+		}
+		visited[target] = true
+		current = target
+	}
+}
+
+// scopeChannelModelContexts re-keys upstream metadata by the public names the
+// channel serves. A mapped alias always takes the limits of the upstream model
+// it resolves to, never those of an upstream model sharing the alias name.
+func scopeChannelModelContexts(channel *model.Channel, upstream map[string]model.ModelContextMetadata) map[string]model.ModelContextMetadata {
+	mapping := normalizeChannelModelMapping(channel)
+	scoped := make(map[string]model.ModelContextMetadata, len(upstream)+len(mapping))
+	for name, values := range upstream {
+		if _, redirected := mapping[name]; redirected {
+			continue
+		}
+		scoped[name] = values
+	}
+	for alias := range mapping {
+		target := resolveChannelModelMapping(mapping, alias)
+		if target == "" {
+			continue
+		}
+		if values, ok := upstream[target]; ok {
+			scoped[alias] = values
+		}
+	}
+	return scoped
+}
+
+// recordChannelModelContexts stores the limits a saved channel's model list
+// just reported, replacing its previous upstream observation, then schedules
+// background probes for limits that are still unknown.
+func recordChannelModelContexts(channel *model.Channel, upstream map[string]model.ModelContextMetadata) {
+	if channel == nil || channel.Id <= 0 {
+		return
+	}
+	if err := model.ReplaceChannelUpstreamModelContexts(channel.Id, scopeChannelModelContexts(channel, upstream)); err != nil {
+		common.SysLog(common.LogText("persist channel model context metadata failed: channel_id=%d, error=%v", channel.Id, err))
+		return
+	}
+	scheduleChannelModelContextProbes(channel)
+}
+
+// refreshSavedChannelModelContext refreshes upstream limits after channel CRUD
+// so a newly saved channel does not depend on a later manual model refresh.
+// For an edit, previous is the channel before the save: nothing runs unless
+// the edit changed model routing, and probe results of models now routed
+// elsewhere are cleared first so those models are probed again.
+func refreshSavedChannelModelContext(channelID int, previous *model.Channel) {
+	if channelID <= 0 {
+		return
+	}
+	go func() {
+		channel, err := model.GetChannelById(channelID, true)
+		if err != nil {
+			common.SysLog(common.LogText("automatic model context refresh load failed: channel_id=%d, error=%v", channelID, err))
+			return
+		}
+		if previous != nil {
+			stale, routingChanged := channelModelProbesInvalidatedByEdit(previous, channel)
+			if !routingChanged {
+				return
+			}
+			if err := model.DeleteChannelProbeModelContexts(channel.Id, stale); err != nil {
+				common.SysLog(common.LogText("clear stale model context probes failed: channel_id=%d, error=%v", channel.Id, err))
+				return
+			}
+		}
+		_, metadata, err := fetchChannelUpstreamModels(channel)
+		if err != nil {
+			common.SysLog(common.LogText("automatic model context refresh failed: channel_id=%d, error=%v", channelID, err))
+			return
+		}
+		recordChannelModelContexts(channel, metadata)
+	}()
+}
+
+// channelModelProbesInvalidatedByEdit returns the public models whose probe
+// results no longer describe what the edited channel routes them to (removed,
+// remapped, or behind a different endpoint), and whether the edit changed
+// model routing at all. Edits to keys, names, priorities and similar fields
+// change neither.
+func channelModelProbesInvalidatedByEdit(previous, current *model.Channel) ([]string, bool) {
+	endpointChanged := previous.Type != current.Type || previous.GetBaseURL() != current.GetBaseURL()
+	previousMapping := normalizeChannelModelMapping(previous)
+	currentMapping := normalizeChannelModelMapping(current)
+	previousModels := normalizeModelNames(previous.GetModels())
+	currentModels := normalizeModelNames(current.GetModels())
+
+	stale := make([]string, 0)
+	for _, name := range previousModels {
+		if endpointChanged || !slices.Contains(currentModels, name) ||
+			resolveChannelModelMapping(previousMapping, name) != resolveChannelModelMapping(currentMapping, name) {
+			stale = append(stale, name)
+		}
+	}
+	routingChanged := endpointChanged || len(stale) > 0 ||
+		slices.ContainsFunc(currentModels, func(name string) bool { return !slices.Contains(previousModels, name) })
+	return stale, routingChanged
+}
+
+const (
+	// Both probes run in the background by default and only trust explicit
+	// upstream limit errors or a successful bounded context search. Set either
+	// environment variable to false to disable that probe for a provider.
+	contextLengthProbeEnv   = "CONTEXT_LENGTH_PROBE_ENABLED"
+	maxOutputTokensProbeEnv = "MAX_OUTPUT_TOKENS_PROBE_ENABLED"
+
+	// The context probe doubles a filler prompt from the start size until the
+	// upstream rejects it or the cap is accepted, then bisects the gap below
+	// the first rejected size down to the resolution. Probe requests consume
+	// prompt tokens on paid upstreams.
+	contextLengthProbePromptTokens    = 4096
+	contextLengthProbeMaxPromptTokens = 1_048_576
+	contextLengthProbeResolution      = 4096
+
+	// The max-output probe asks for more tokens than any model allows; the
+	// requested value itself is never accepted as the parsed limit.
+	maxOutputTokensProbeRequestedTokens = 1_000_000
+
+	modelContextProbeTimeout          = 60 * time.Second
+	modelContextProbeMaxResponseBytes = 64 << 10
+
+	// Smallest context limit accepted from an error message; smaller numbers
+	// are almost certainly not the model's context window.
+	minProbedContextLength = 256
+)
+
+// modelContextProbesInFlight holds channel upstream models being probed right
+// now, so concurrent saves never start the same probe twice. Completed probes
+// are tracked durably by their database probe rows instead.
+var modelContextProbesInFlight = struct {
+	sync.Mutex
+	keys map[string]struct{}
+}{keys: make(map[string]struct{})}
+
+var contextLimitErrorPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)maximum context length is (\d[\d,]*)`),
+	regexp.MustCompile(`(?i)context window (?:limit )?(?:is|of) (\d[\d,]*)`),
+	regexp.MustCompile(`(?i)max(?:imum)?[ _](?:context|input)[ _](?:length|tokens?)(?: allowed)?(?: is| of|:|=)\s*(\d[\d,]*)`),
+	regexp.MustCompile(`(?i)\d[\d,]* tokens? > (\d[\d,]*) maximum`),
+}
+
+var maxOutputLimitErrorPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)supports at most (\d[\d,]*) (?:completion|output) tokens`),
+	regexp.MustCompile(`(?i)> (\d[\d,]*),? which is the maximum allowed number of (?:output|completion) tokens`),
+	regexp.MustCompile(`(?i)max(?:imum)?[ _](?:output|completion)[ _]tokens?(?: allowed)?(?: is| of|:|=)\s*(\d[\d,]*)`),
+	regexp.MustCompile(`(?i)valid range of max_(?:completion_)?tokens is \[\s*\d+\s*,\s*(\d[\d,]*)\s*\]`),
+	regexp.MustCompile(`(?i)max_(?:completion_|output_)?tokens[^.\d]{0,40}(?:less than or equal to|<=|at most|no more than|not exceed|cannot exceed)\s*(\d[\d,]*)`),
+}
+
+// parseExplicitLimitError returns the first limit stated by an upstream error
+// body that matches one of patterns and satisfies accept, or 0.
+func parseExplicitLimitError(statusCode int, body []byte, patterns []*regexp.Regexp, accept func(int) bool) int {
+	if statusCode < http.StatusBadRequest {
+		return 0
+	}
+	text := string(body)
+	for _, pattern := range patterns {
+		for _, match := range pattern.FindAllStringSubmatch(text, -1) {
+			value, err := strconv.Atoi(strings.ReplaceAll(match[1], ",", ""))
+			if err == nil && value > 0 && value <= math.MaxInt32 && accept(value) {
+				return value
+			}
+		}
+	}
+	return 0
+}
+
+func parseContextLimitError(statusCode int, body []byte) int {
+	return parseExplicitLimitError(statusCode, body, contextLimitErrorPatterns, func(value int) bool {
+		return value >= minProbedContextLength
+	})
+}
+
+func parseMaxOutputLimitError(statusCode int, body []byte) int {
+	return parseExplicitLimitError(statusCode, body, maxOutputLimitErrorPatterns, func(value int) bool {
+		return value < maxOutputTokensProbeRequestedTokens
+	})
+}
+
+func claimModelContextProbe(channelID int, upstreamModel string) bool {
+	key := fmt.Sprintf("%d:%s", channelID, upstreamModel)
+	modelContextProbesInFlight.Lock()
+	defer modelContextProbesInFlight.Unlock()
+	if _, running := modelContextProbesInFlight.keys[key]; running {
+		return false
+	}
+	modelContextProbesInFlight.keys[key] = struct{}{}
+	return true
+}
+
+func releaseModelContextProbe(channelID int, upstreamModel string) {
+	modelContextProbesInFlight.Lock()
+	defer modelContextProbesInFlight.Unlock()
+	delete(modelContextProbesInFlight.keys, fmt.Sprintf("%d:%s", channelID, upstreamModel))
+}
+
+// modelContextProbeJob probes one upstream model of a channel once and stores
+// the result under every public model name the channel maps to it.
+type modelContextProbeJob struct {
+	publicModels  []string
+	upstreamModel string
+	probeContext  bool
+	probeOutput   bool
+}
+
+// scheduleChannelModelContextProbes starts background probes for the models of
+// a channel that have no probe row yet. Public names the channel maps to the
+// same upstream model share one probe. The database probe row is the durable
+// completion marker; the in-memory claim only stops concurrent duplicates.
+func scheduleChannelModelContextProbes(channel *model.Channel) {
+	probeContext := common.GetEnvOrDefaultBool(contextLengthProbeEnv, true)
+	// Validate published output limits automatically. Providers normally reject
+	// an oversized max_tokens before generation; set this to false to disable
+	// the request-level check for providers with unusual semantics.
+	probeOutput := common.GetEnvOrDefaultBool(maxOutputTokensProbeEnv, true)
+	if (!probeContext && !probeOutput) || channel.Type != constant.ChannelTypeOpenAI {
+		return
+	}
+	known, err := model.GetChannelModelContexts(channel.Id)
+	if err != nil {
+		common.SysLog(common.LogText("load channel model context metadata failed: channel_id=%d, error=%v", channel.Id, err))
+		return
+	}
+	probed, err := model.GetChannelProbeModelNames(channel.Id)
+	if err != nil {
+		common.SysLog(common.LogText("load channel model probe state failed: channel_id=%d, error=%v", channel.Id, err))
+		return
+	}
+	mapping := normalizeChannelModelMapping(channel)
+	jobs := make([]modelContextProbeJob, 0)
+	jobIndex := make(map[string]int)
+	for _, publicModel := range normalizeModelNames(channel.GetModels()) {
+		if _, alreadyProbed := probed[publicModel]; alreadyProbed {
+			continue
+		}
+		upstreamModel := resolveChannelModelMapping(mapping, publicModel)
+		if upstreamModel == "" {
+			continue
+		}
+		index, ok := jobIndex[upstreamModel]
+		if !ok {
+			index = len(jobs)
+			jobIndex[upstreamModel] = index
+			jobs = append(jobs, modelContextProbeJob{upstreamModel: upstreamModel, probeOutput: probeOutput})
+		}
+		jobs[index].publicModels = append(jobs[index].publicModels, publicModel)
+		jobs[index].probeContext = jobs[index].probeContext || (probeContext && known[publicModel].ContextLength <= 0)
+	}
+	jobs = slices.DeleteFunc(jobs, func(job modelContextProbeJob) bool {
+		return (!job.probeContext && !job.probeOutput) || !claimModelContextProbe(channel.Id, job.upstreamModel)
+	})
+	if len(jobs) == 0 {
+		return
+	}
+	probeChannel := *channel
+	go func() {
+		defer func() {
+			for _, job := range jobs {
+				releaseModelContextProbe(probeChannel.Id, job.upstreamModel)
+			}
+			if r := recover(); r != nil {
+				common.SysError(common.LogText("model context probe panic: channel_id=%d, error=%v", probeChannel.Id, r))
+			}
+		}()
+		for _, job := range jobs {
+			runModelContextProbe(&probeChannel, job)
+		}
+	}()
+}
+
+// probeContextModelLimit returns the context limit an upstream states in an
+// error, or else a conservative lower bound: the largest prompt_tokens the
+// upstream reported for an accepted request. Using reported usage instead of
+// the filler size keeps a provider that silently truncates prompts, or that
+// tokenizes the filler differently, from inflating the bound.
+func probeContextModelLimit(channel *model.Channel, modelName string) (int, error) {
+	accepted, acceptedSize, rejectedSize := 0, 0, 0
+	for size := contextLengthProbePromptTokens; size <= contextLengthProbeMaxPromptTokens; size *= 2 {
+		outcome, err := sendContextLengthProbe(channel, modelName, size)
+		if err != nil {
+			return accepted, err
+		}
+		if outcome.limit > 0 {
+			return outcome.limit, nil
+		}
+		if outcome.rejected {
+			rejectedSize = size
+			break
+		}
+		if outcome.promptTokens <= accepted {
+			// The reported prompt stopped growing: the upstream truncates.
+			return accepted, nil
+		}
+		accepted, acceptedSize = outcome.promptTokens, size
+	}
+	// A rejection before any acceptance may have an unrelated cause, so only
+	// a gap above a request the upstream already accepted is bisected.
+	if accepted == 0 || rejectedSize == 0 {
+		return accepted, nil
+	}
+	for rejectedSize-acceptedSize > contextLengthProbeResolution {
+		size := acceptedSize + (rejectedSize-acceptedSize)/2
+		outcome, err := sendContextLengthProbe(channel, modelName, size)
+		if err != nil {
+			return accepted, err
+		}
+		if outcome.limit > 0 {
+			return outcome.limit, nil
+		}
+		if outcome.rejected {
+			rejectedSize = size
+			continue
+		}
+		accepted, acceptedSize = max(accepted, outcome.promptTokens), size
+	}
+	return accepted, nil
+}
+
+type contextLengthProbeOutcome struct {
+	promptTokens int  // prompt_tokens reported by an accepted request
+	limit        int  // context limit stated explicitly by a rejection
+	rejected     bool // client-error rejection that states no limit
+}
+
+// sendContextLengthProbe sends a filler prompt of roughly size tokens with
+// max_tokens=1. Rate limits, server errors, and accepted responses without
+// usage are errors, so they never shrink or inflate the probed bound.
+func sendContextLengthProbe(channel *model.Channel, modelName string, size int) (contextLengthProbeOutcome, error) {
+	status, body, err := probeModelLimitResponse(channel, map[string]any{
+		"model":      modelName,
+		"messages":   []map[string]string{{"role": "user", "content": strings.Repeat(" x", size)}},
+		"max_tokens": 1,
+	})
+	if err != nil {
+		return contextLengthProbeOutcome{}, err
+	}
+	if limit := parseContextLimitError(status, body); limit > 0 {
+		return contextLengthProbeOutcome{limit: limit}, nil
+	}
+	switch {
+	case status >= http.StatusOK && status < http.StatusMultipleChoices:
+		var response struct {
+			Usage struct {
+				PromptTokens int `json:"prompt_tokens"`
+			} `json:"usage"`
+		}
+		if err := common.Unmarshal(body, &response); err != nil {
+			return contextLengthProbeOutcome{}, err
+		}
+		if response.Usage.PromptTokens <= 0 {
+			return contextLengthProbeOutcome{}, errors.New("accepted context probe reported no prompt_tokens")
+		}
+		return contextLengthProbeOutcome{promptTokens: response.Usage.PromptTokens}, nil
+	case status == http.StatusBadRequest, status == http.StatusRequestEntityTooLarge, status == http.StatusUnprocessableEntity:
+		return contextLengthProbeOutcome{rejected: true}, nil
+	default:
+		return contextLengthProbeOutcome{}, fmt.Errorf("context probe status code: %d", status)
+	}
+}
+
+func runModelContextProbe(channel *model.Channel, job modelContextProbeJob) {
+	var values model.ModelContextMetadata
+	if job.probeContext {
+		limit, err := probeContextModelLimit(channel, job.upstreamModel)
+		if err != nil {
+			common.SysLog(common.LogText("model context length probe failed: channel_id=%d, model=%s, error=%v", channel.Id, job.upstreamModel, err))
+		}
+		values.ContextLength = limit
+		values.ContextWindow = limit
+	}
+	if job.probeOutput {
+		status, body, err := probeModelLimitResponse(channel, map[string]any{
+			"model":      job.upstreamModel,
+			"messages":   []map[string]string{{"role": "user", "content": "Reply with OK only."}},
+			"max_tokens": maxOutputTokensProbeRequestedTokens,
+			"stop":       []string{"\n"},
+		})
+		if err != nil {
+			common.SysLog(common.LogText("model max output probe failed: channel_id=%d, model=%s, error=%v", channel.Id, job.upstreamModel, err))
+		} else {
+			values.MaxOutputTokens = parseMaxOutputLimitError(status, body)
+			if values.ContextLength <= 0 {
+				values.ContextLength = parseContextLimitError(status, body)
+				values.ContextWindow = values.ContextLength
+			}
+		}
+	}
+	// The channel may have been edited while the probe ran; a model it now
+	// routes elsewhere keeps no result, so the edit's own probe decides it.
+	current, err := model.GetChannelById(channel.Id, false)
+	if err != nil {
+		common.SysLog(common.LogText("reload channel after model context probe failed: channel_id=%d, error=%v", channel.Id, err))
+		return
+	}
+	stale, _ := channelModelProbesInvalidatedByEdit(channel, current)
+	for _, publicModel := range job.publicModels {
+		if slices.Contains(stale, publicModel) {
+			continue
+		}
+		if err := model.UpsertChannelProbeModelContext(channel.Id, publicModel, values); err != nil {
+			common.SysLog(common.LogText("persist probed model context failed: channel_id=%d, model=%s, error=%v", channel.Id, publicModel, err))
+		}
+	}
+}
+
+// probeModelLimit posts one chat completion request and parses an explicit
+// limit from the error response. Accepted requests yield 0.
+func probeModelLimit(channel *model.Channel, request map[string]any, parse func(int, []byte) int) (int, error) {
+	status, body, err := probeModelLimitResponse(channel, request)
+	if err != nil {
+		return 0, err
+	}
+	return parse(status, body), nil
+}
+
+func probeModelLimitResponse(channel *model.Channel, request map[string]any) (int, []byte, error) {
+	payload, err := common.Marshal(request)
+	if err != nil {
+		return 0, nil, err
+	}
+	baseURL := constant.GetChannelBaseURL(channel.Type)
+	if channel.GetBaseURL() != "" {
+		baseURL = channel.GetBaseURL()
+	}
+	requestURL := fmt.Sprintf("%s/v1/chat/completions", baseURL)
+
+	key, _, apiErr := channel.GetNextEnabledKey()
+	if apiErr != nil {
+		return 0, nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+	}
+	key = strings.TrimSpace(key)
+	headers, err := buildFetchModelsHeaders(channel, key)
+	if err != nil {
+		return 0, nil, sanitizeFetchModelsError(err, key)
+	}
+	headers.Set("Content-Type", "application/json")
+
+	ctx, cancel := context.WithTimeout(context.Background(), modelContextProbeTimeout)
+	defer cancel()
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, bytes.NewReader(payload))
+	if err != nil {
+		return 0, nil, sanitizeFetchModelsError(err, key)
+	}
+	for name, values := range headers {
+		for _, value := range values {
+			httpRequest.Header.Add(name, value)
+		}
+		if strings.EqualFold(name, "Host") {
+			httpRequest.Host = headers.Get(name)
+		}
+	}
+	setting := channel.GetSetting()
+	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
+	if err != nil {
+		return 0, nil, err
+	}
+	response, err := client.Do(httpRequest)
+	if err != nil {
+		return 0, nil, sanitizeAdvancedCustomRequestError(err, key, requestURL)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, modelContextProbeMaxResponseBytes))
+	if err != nil {
+		return 0, nil, err
+	}
+	return response.StatusCode, body, nil
 }
 
 func sanitizeFetchModelsError(err error, key string) error {
@@ -363,13 +940,22 @@ func getFetchModelsResponseBody(method string, requestURL string, channel *model
 	return io.ReadAll(response.Body)
 }
 
+// fetchChannelUpstreamModelIDs lists upstream model IDs without persisting
+// capability metadata; used for previews of unsaved channel settings.
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
+	ids, _, err := fetchChannelUpstreamModels(channel)
+	return ids, err
+}
+
+// fetchChannelUpstreamModels lists upstream model IDs together with any
+// capability metadata the model-list endpoint reports, keyed by upstream ID.
+func fetchChannelUpstreamModels(channel *model.Channel) ([]string, map[string]model.ModelContextMetadata, error) {
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		plugin, ok := jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
 		if !ok {
-			return nil, fmt.Errorf("task plugin %q is not registered", channel.GetSetting().TaskPluginKey)
+			return nil, nil, fmt.Errorf("task plugin %q is not registered", channel.GetSetting().TaskPluginKey)
 		}
-		return normalizeModelNames(plugin.Meta.Models), nil
+		return normalizeModelNames(plugin.Meta.Models), nil, nil
 	}
 	baseURL := constant.GetChannelBaseURL(channel.Type)
 	if channel.GetBaseURL() != "" {
@@ -380,32 +966,33 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		key := strings.TrimSpace(strings.Split(channel.Key, "\n")[0])
 		models, err := ollama.FetchOllamaModels(baseURL, key)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		return normalizeModelNames(lo.Map(models, func(item ollama.OllamaModel, _ int) string {
 			return item.Name
-		})), nil
+		})), nil, nil
 	}
 
 	if channel.Type == constant.ChannelTypeGemini {
 		key, _, apiErr := channel.GetNextEnabledKey()
 		if apiErr != nil {
-			return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+			return nil, nil, fmt.Errorf("failed to get channel key: %w", apiErr)
 		}
 		key = strings.TrimSpace(key)
 		models, err := gemini.FetchGeminiModels(baseURL, key, channel.GetSetting())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return normalizeModelNames(models), nil
+		return normalizeModelNames(models), nil, nil
 	}
 
 	if constant.IsAdvancedCustomChannel(channel.Type) {
-		return fetchAdvancedCustomUpstreamModelIDs(channel, baseURL)
+		return fetchAdvancedCustomUpstreamModels(channel, baseURL)
 	}
 
 	if channel.Type == constant.ChannelTypeCodex {
-		return service.FetchCodexChannelModels(channel)
+		ids, err := service.FetchCodexChannelModels(channel)
+		return ids, nil, err
 	}
 
 	var url string
@@ -439,37 +1026,34 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 
 	key, _, apiErr := channel.GetNextEnabledKey()
 	if apiErr != nil {
-		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+		return nil, nil, fmt.Errorf("failed to get channel key: %w", apiErr)
 	}
 	key = strings.TrimSpace(key)
 
 	headers, err := buildFetchModelsHeaders(channel, key)
 	if err != nil {
-		return nil, sanitizeFetchModelsError(err, key)
+		return nil, nil, sanitizeFetchModelsError(err, key)
 	}
 
 	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
 	if err != nil {
-		return nil, sanitizeAdvancedCustomRequestError(err, key, url)
+		return nil, nil, sanitizeAdvancedCustomRequestError(err, key, url)
 	}
 
 	var result OpenAIModelsResponse
 	if err := common.Unmarshal(body, &result); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ids := lo.Map(result.Data, func(item OpenAIModel, _ int) string {
-		if channel.Type == constant.ChannelTypeGemini {
-			return strings.TrimPrefix(item.ID, "models/")
-		}
-		return item.ID
+		return upstreamListedModelName(item.ID, channel.Type)
 	})
-	return normalizeModelNames(ids), nil
+	return normalizeModelNames(ids), collectOpenAIModelContextMetadata(result.Data, channel.Type), nil
 }
 
-func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
+func fetchAdvancedCustomUpstreamModels(channel *model.Channel, baseURL string) ([]string, map[string]model.ModelContextMetadata, error) {
 	key, _, apiErr := channel.GetNextEnabledKey()
 	if apiErr != nil {
-		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+		return nil, nil, fmt.Errorf("failed to get channel key: %w", apiErr)
 	}
 	key = strings.TrimSpace(key)
 
@@ -488,17 +1072,17 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string)
 	adaptor := &advancedcustom.Adaptor{}
 	url, headers, err := adaptor.BuildModelListRequest(info)
 	if err != nil {
-		return nil, sanitizeFetchModelsError(err, key)
+		return nil, nil, sanitizeFetchModelsError(err, key)
 	}
 	if err := applyFetchModelsHeaderOverrides(channel, key, headers); err != nil {
-		return nil, sanitizeFetchModelsError(err, key)
+		return nil, nil, sanitizeFetchModelsError(err, key)
 	}
 
 	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
 	if err != nil {
-		return nil, sanitizeFetchModelsError(err, key)
+		return nil, nil, sanitizeFetchModelsError(err, key)
 	}
-	return parseOpenAIModelIDs(body)
+	return parseOpenAIModelList(body)
 }
 
 func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool) error {

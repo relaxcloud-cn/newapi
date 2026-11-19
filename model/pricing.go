@@ -30,6 +30,9 @@ type Pricing struct {
 	Description            string                               `json:"description,omitempty"`
 	Icon                   string                               `json:"icon,omitempty"`
 	Tags                   string                               `json:"tags,omitempty"`
+	ContextLength          int                                  `json:"context_length,omitempty"`
+	ContextWindow          int                                  `json:"context_window,omitempty"`
+	MaxOutputTokens        int                                  `json:"max_output_tokens,omitempty"`
 	VendorID               int                                  `json:"vendor_id,omitempty"`
 	QuotaType              int                                  `json:"quota_type"`
 	ModelRatio             float64                              `json:"model_ratio"`
@@ -64,10 +67,11 @@ var (
 	lastGetPricingTime   time.Time
 	updatePricingLock    sync.Mutex
 
-	// 缓存映射：模型名 -> 启用分组 / 计费类型
-	modelEnableGroups     = make(map[string][]string)
-	modelQuotaTypeMap     = make(map[string]int)
-	modelEnableGroupsLock = sync.RWMutex{}
+	// 缓存映射：模型名 -> 启用分组 / 计费类型 / 管理员配置的上下文元数据
+	modelEnableGroups       = make(map[string][]string)
+	modelQuotaTypeMap       = make(map[string]int)
+	modelConfiguredContexts = make(map[string]ModelContextMetadata)
+	modelEnableGroupsLock   = sync.RWMutex{}
 )
 
 var (
@@ -105,6 +109,14 @@ func GetVendors() []PricingVendor {
 		GetPricing()
 	}
 	return vendorsList
+}
+
+// GetModelConfiguredContextMetadata returns the context limits configured on
+// the model metadata entry that applies to modelName (including name rules).
+func GetModelConfiguredContextMetadata(modelName string) ModelContextMetadata {
+	modelEnableGroupsLock.RLock()
+	defer modelEnableGroupsLock.RUnlock()
+	return modelConfiguredContexts[modelName]
 }
 
 func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
@@ -341,6 +353,9 @@ func updatePricing() {
 			pricing.Description = meta.Description
 			pricing.Icon = meta.Icon
 			pricing.Tags = meta.Tags
+			pricing.ContextLength = meta.ContextLength
+			pricing.ContextWindow = meta.ContextWindow
+			pricing.MaxOutputTokens = meta.MaxOutputTokens
 			pricing.VendorID = meta.VendorID
 		}
 		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
@@ -437,9 +452,18 @@ func updatePricing() {
 	modelEnableGroupsLock.Lock()
 	modelEnableGroups = make(map[string][]string)
 	modelQuotaTypeMap = make(map[string]int)
+	modelConfiguredContexts = make(map[string]ModelContextMetadata)
 	for _, p := range pricingMap {
 		modelEnableGroups[p.ModelName] = p.EnableGroup
 		modelQuotaTypeMap[p.ModelName] = p.QuotaType
+		configured := ModelContextMetadata{
+			ContextLength:   p.ContextLength,
+			ContextWindow:   p.ContextWindow,
+			MaxOutputTokens: p.MaxOutputTokens,
+		}.Normalized()
+		if !configured.IsEmpty() {
+			modelConfiguredContexts[p.ModelName] = configured
+		}
 	}
 	modelEnableGroupsLock.Unlock()
 

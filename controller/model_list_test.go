@@ -529,3 +529,97 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
 }
+
+func TestListModelsExposesConservativeContextMetadata(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.ChannelModelContext{}))
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	require.NoError(t, db.Create(&model.User{
+		Id:       1010,
+		Username: "context-metadata-user",
+		Password: "password",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+
+	aliasMapping := `{"zz-ctx-shared":"upstream-shared"}`
+	channels := []*model.Channel{
+		{Id: 801, Type: constant.ChannelTypeOpenAI, Key: "key-801", Status: common.ChannelStatusEnabled, Name: "ctx-801", Group: "default", Models: "zz-ctx-shared,zz-ctx-admin,zz-ctx-plain"},
+		{Id: 802, Type: constant.ChannelTypeOpenAI, Key: "key-802", Status: common.ChannelStatusEnabled, Name: "ctx-802", Group: "default", Models: "zz-ctx-shared", ModelMapping: &aliasMapping},
+		{Id: 803, Type: constant.ChannelTypeOpenAI, Key: "key-803", Status: common.ChannelStatusEnabled, Name: "ctx-803", Group: "vip", Models: "zz-ctx-shared"},
+	}
+	for _, channel := range channels {
+		require.NoError(t, db.Create(channel).Error)
+	}
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "zz-ctx-shared", ChannelId: 801, Enabled: true},
+		{Group: "default", Model: "zz-ctx-shared", ChannelId: 802, Enabled: true},
+		{Group: "default", Model: "zz-ctx-admin", ChannelId: 801, Enabled: true},
+		{Group: "default", Model: "zz-ctx-plain", ChannelId: 801, Enabled: true},
+		{Group: "vip", Model: "zz-ctx-shared", ChannelId: 803, Enabled: true},
+	}).Error)
+	require.NoError(t, db.Create(&model.Model{
+		ModelName:     "zz-ctx-admin",
+		ContextLength: 50000,
+		Status:        1,
+		NameRule:      model.NameRuleExact,
+	}).Error)
+
+	recordChannelModelContexts(channels[0], map[string]model.ModelContextMetadata{
+		"zz-ctx-shared": {ContextLength: 131072, MaxOutputTokens: 8192},
+		"zz-ctx-admin":  {ContextLength: 1000, MaxOutputTokens: 2048},
+	})
+	// Channel 802 serves zz-ctx-shared through its mapping, so the upstream
+	// model's limits apply and the same-named upstream entry is ignored.
+	recordChannelModelContexts(channels[1], map[string]model.ModelContextMetadata{
+		"upstream-shared": {ContextLength: 32768, MaxOutputTokens: 16384},
+		"zz-ctx-shared":   {ContextLength: 999999},
+	})
+	// Channel 803 is only reachable from the vip group.
+	recordChannelModelContexts(channels[2], map[string]model.ModelContextMetadata{
+		"zz-ctx-shared": {ContextLength: 4096, MaxOutputTokens: 1024},
+	})
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	ctx.Set("id", 1010)
+
+	ListModels(ctx, constant.ChannelTypeOpenAI)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	byID := make(map[string]map[string]any, len(payload.Data))
+	for _, item := range payload.Data {
+		byID[item["id"].(string)] = item
+	}
+	require.Len(t, byID, 3)
+
+	shared := byID["zz-ctx-shared"]
+	assert.EqualValues(t, 32768, shared["context_length"])
+	assert.EqualValues(t, 32768, shared["context_window"])
+	assert.EqualValues(t, 8192, shared["max_output_tokens"])
+
+	// Configured metadata wins per field; unconfigured fields use observations.
+	admin := byID["zz-ctx-admin"]
+	assert.EqualValues(t, 50000, admin["context_length"])
+	assert.EqualValues(t, 50000, admin["context_window"])
+	assert.EqualValues(t, 2048, admin["max_output_tokens"])
+
+	plain := byID["zz-ctx-plain"]
+	assert.Contains(t, plain, "supported_endpoint_types")
+	assert.NotContains(t, plain, "context_length")
+	assert.NotContains(t, plain, "context_window")
+	assert.NotContains(t, plain, "max_output_tokens")
+
+	var stored model.Model
+	require.NoError(t, db.Where("model_name = ?", "zz-ctx-admin").First(&stored).Error)
+	assert.Equal(t, 50000, stored.ContextLength)
+	assert.Zero(t, stored.MaxOutputTokens)
+}
