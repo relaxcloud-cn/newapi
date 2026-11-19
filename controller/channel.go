@@ -340,6 +340,8 @@ func FetchUpstreamModels(c *gin.Context) {
 
 	ids, contextMetadata, err := fetchChannelUpstreamModels(channel)
 	if err != nil {
+		// A saved model can accept generation even when discovery is unavailable.
+		scheduleChannelModelContextProbes(channel)
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
 		return
 	}

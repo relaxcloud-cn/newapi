@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -461,6 +460,7 @@ func refreshSavedChannelModelContext(channelID int, previous *model.Channel) {
 		_, metadata, err := fetchChannelUpstreamModels(channel)
 		if err != nil {
 			common.SysLog(common.LogText("automatic model context refresh failed: channel_id=%d, error=%v", channelID, err))
+			scheduleChannelModelContextProbes(channel)
 			return
 		}
 		recordChannelModelContexts(channel, metadata)
@@ -482,7 +482,7 @@ func channelModelProbesInvalidatedByEdit(previous, current *model.Channel) ([]st
 	stale := make([]string, 0)
 	for _, name := range previousModels {
 		if endpointChanged || !slices.Contains(currentModels, name) ||
-			resolveChannelModelMapping(previousMapping, name) != resolveChannelModelMapping(currentMapping, name) {
+			modelProbeRouteKey(previous, name, resolveChannelModelMapping(previousMapping, name)) != modelProbeRouteKey(current, name, resolveChannelModelMapping(currentMapping, name)) {
 			stale = append(stale, name)
 		}
 	}
@@ -544,7 +544,7 @@ var maxOutputLimitErrorPatterns = []*regexp.Regexp{
 // parseExplicitLimitError returns the first limit stated by an upstream error
 // body that matches one of patterns and satisfies accept, or 0.
 func parseExplicitLimitError(statusCode int, body []byte, patterns []*regexp.Regexp, accept func(int) bool) int {
-	if statusCode < http.StatusBadRequest {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusRequestEntityTooLarge && statusCode != http.StatusUnprocessableEntity {
 		return 0
 	}
 	text := string(body)
@@ -595,6 +595,7 @@ type modelContextProbeJob struct {
 	upstreamModel string
 	probeContext  bool
 	probeOutput   bool
+	claimKey      string
 }
 
 // scheduleChannelModelContextProbes starts background probes for the models of
@@ -607,7 +608,7 @@ func scheduleChannelModelContextProbes(channel *model.Channel) {
 	// an oversized max_tokens before generation; set this to false to disable
 	// the request-level check for providers with unusual semantics.
 	probeOutput := common.GetEnvOrDefaultBool(maxOutputTokensProbeEnv, true)
-	if (!probeContext && !probeOutput) || channel.Type != constant.ChannelTypeOpenAI {
+	if (!probeContext && !probeOutput) || channel == nil || channel.Id <= 0 {
 		return
 	}
 	known, err := model.GetChannelModelContexts(channel.Id)
@@ -631,17 +632,21 @@ func scheduleChannelModelContextProbes(channel *model.Channel) {
 		if upstreamModel == "" {
 			continue
 		}
-		index, ok := jobIndex[upstreamModel]
+		if len(modelProbePaths(channel, publicModel, upstreamModel)) == 0 {
+			continue
+		}
+		key := modelProbeRouteKey(channel, publicModel, upstreamModel)
+		index, ok := jobIndex[key]
 		if !ok {
 			index = len(jobs)
-			jobIndex[upstreamModel] = index
-			jobs = append(jobs, modelContextProbeJob{upstreamModel: upstreamModel, probeOutput: probeOutput})
+			jobIndex[key] = index
+			jobs = append(jobs, modelContextProbeJob{upstreamModel: upstreamModel, probeOutput: probeOutput, claimKey: key})
 		}
 		jobs[index].publicModels = append(jobs[index].publicModels, publicModel)
 		jobs[index].probeContext = jobs[index].probeContext || (probeContext && known[publicModel].ContextLength <= 0)
 	}
 	jobs = slices.DeleteFunc(jobs, func(job modelContextProbeJob) bool {
-		return (!job.probeContext && !job.probeOutput) || !claimModelContextProbe(channel.Id, job.upstreamModel)
+		return (!job.probeContext && !job.probeOutput) || !claimModelContextProbe(channel.Id, job.claimKey)
 	})
 	if len(jobs) == 0 {
 		return
@@ -650,14 +655,25 @@ func scheduleChannelModelContextProbes(channel *model.Channel) {
 	go func() {
 		defer func() {
 			for _, job := range jobs {
-				releaseModelContextProbe(probeChannel.Id, job.upstreamModel)
+				releaseModelContextProbe(probeChannel.Id, job.claimKey)
 			}
 			if r := recover(); r != nil {
 				common.SysError(common.LogText("model context probe panic: channel_id=%d, error=%v", probeChannel.Id, r))
 			}
 		}()
+		// Bulk discovery reads a reduced column set. Transport needs the full
+		// saved configuration (Azure creation time, organization and overrides).
+		current, err := model.GetChannelById(probeChannel.Id, true)
+		if err != nil {
+			common.SysLog(common.LogText("load channel for model context probe failed: channel_id=%d, error=%v", probeChannel.Id, err))
+			return
+		}
 		for _, job := range jobs {
-			runModelContextProbe(&probeChannel, job)
+			mapped := resolveChannelModelMapping(normalizeChannelModelMapping(current), job.publicModels[0])
+			if job.upstreamModel != mapped || job.claimKey != modelProbeRouteKey(current, job.publicModels[0], mapped) {
+				continue
+			}
+			runModelContextProbe(current, job)
 		}
 	}()
 }
@@ -667,10 +683,10 @@ func scheduleChannelModelContextProbes(channel *model.Channel) {
 // upstream reported for an accepted request. Using reported usage instead of
 // the filler size keeps a provider that silently truncates prompts, or that
 // tokenizes the filler differently, from inflating the bound.
-func probeContextModelLimit(channel *model.Channel, modelName string) (int, error) {
+func (probe *modelProbeSession) contextLimit() (int, error) {
 	accepted, acceptedSize, rejectedSize := 0, 0, 0
 	for size := contextLengthProbePromptTokens; size <= contextLengthProbeMaxPromptTokens; size *= 2 {
-		outcome, err := sendContextLengthProbe(channel, modelName, size)
+		outcome, err := probe.contextProbe(size)
 		if err != nil {
 			return accepted, err
 		}
@@ -694,7 +710,7 @@ func probeContextModelLimit(channel *model.Channel, modelName string) (int, erro
 	}
 	for rejectedSize-acceptedSize > contextLengthProbeResolution {
 		size := acceptedSize + (rejectedSize-acceptedSize)/2
-		outcome, err := sendContextLengthProbe(channel, modelName, size)
+		outcome, err := probe.contextProbe(size)
 		if err != nil {
 			return accepted, err
 		}
@@ -716,15 +732,11 @@ type contextLengthProbeOutcome struct {
 	rejected     bool // client-error rejection that states no limit
 }
 
-// sendContextLengthProbe sends a filler prompt of roughly size tokens with
-// max_tokens=1. Rate limits, server errors, and accepted responses without
-// usage are errors, so they never shrink or inflate the probed bound.
-func sendContextLengthProbe(channel *model.Channel, modelName string, size int) (contextLengthProbeOutcome, error) {
-	status, body, err := probeModelLimitResponse(channel, map[string]any{
-		"model":      modelName,
-		"messages":   []map[string]string{{"role": "user", "content": strings.Repeat(" x", size)}},
-		"max_tokens": 1,
-	})
+// contextProbe sends a filler prompt with the protocol's minimum output budget
+// (one token, or sixteen for Responses). Transient errors and missing usage do
+// not establish a model limit.
+func (probe *modelProbeSession) contextProbe(size int) (contextLengthProbeOutcome, error) {
+	status, body, format, err := probe.request(strings.Repeat(" x", size), 1)
 	if err != nil {
 		return contextLengthProbeOutcome{}, err
 	}
@@ -733,18 +745,11 @@ func sendContextLengthProbe(channel *model.Channel, modelName string, size int) 
 	}
 	switch {
 	case status >= http.StatusOK && status < http.StatusMultipleChoices:
-		var response struct {
-			Usage struct {
-				PromptTokens int `json:"prompt_tokens"`
-			} `json:"usage"`
-		}
-		if err := common.Unmarshal(body, &response); err != nil {
+		inputTokens, err := modelProbeInputTokens(body, format)
+		if err != nil {
 			return contextLengthProbeOutcome{}, err
 		}
-		if response.Usage.PromptTokens <= 0 {
-			return contextLengthProbeOutcome{}, errors.New("accepted context probe reported no prompt_tokens")
-		}
-		return contextLengthProbeOutcome{promptTokens: response.Usage.PromptTokens}, nil
+		return contextLengthProbeOutcome{promptTokens: inputTokens}, nil
 	case status == http.StatusBadRequest, status == http.StatusRequestEntityTooLarge, status == http.StatusUnprocessableEntity:
 		return contextLengthProbeOutcome{rejected: true}, nil
 	default:
@@ -753,9 +758,13 @@ func sendContextLengthProbe(channel *model.Channel, modelName string, size int) 
 }
 
 func runModelContextProbe(channel *model.Channel, job modelContextProbeJob) {
+	if len(job.publicModels) == 0 {
+		return
+	}
+	probe := newModelProbeSession(channel, job.publicModels[0], job.upstreamModel)
 	var values model.ModelContextMetadata
 	if job.probeContext {
-		limit, err := probeContextModelLimit(channel, job.upstreamModel)
+		limit, err := probe.contextLimit()
 		if err != nil {
 			common.SysLog(common.LogText("model context length probe failed: channel_id=%d, model=%s, error=%v", channel.Id, job.upstreamModel, err))
 		}
@@ -763,12 +772,7 @@ func runModelContextProbe(channel *model.Channel, job modelContextProbeJob) {
 		values.ContextWindow = limit
 	}
 	if job.probeOutput {
-		status, body, err := probeModelLimitResponse(channel, map[string]any{
-			"model":      job.upstreamModel,
-			"messages":   []map[string]string{{"role": "user", "content": "Reply with OK only."}},
-			"max_tokens": maxOutputTokensProbeRequestedTokens,
-			"stop":       []string{"\n"},
-		})
+		status, body, _, err := probe.request("Reply with OK only.", maxOutputTokensProbeRequestedTokens)
 		if err != nil {
 			common.SysLog(common.LogText("model max output probe failed: channel_id=%d, model=%s, error=%v", channel.Id, job.upstreamModel, err))
 		} else {
@@ -795,69 +799,6 @@ func runModelContextProbe(channel *model.Channel, job modelContextProbeJob) {
 			common.SysLog(common.LogText("persist probed model context failed: channel_id=%d, model=%s, error=%v", channel.Id, publicModel, err))
 		}
 	}
-}
-
-// probeModelLimit posts one chat completion request and parses an explicit
-// limit from the error response. Accepted requests yield 0.
-func probeModelLimit(channel *model.Channel, request map[string]any, parse func(int, []byte) int) (int, error) {
-	status, body, err := probeModelLimitResponse(channel, request)
-	if err != nil {
-		return 0, err
-	}
-	return parse(status, body), nil
-}
-
-func probeModelLimitResponse(channel *model.Channel, request map[string]any) (int, []byte, error) {
-	payload, err := common.Marshal(request)
-	if err != nil {
-		return 0, nil, err
-	}
-	baseURL := constant.GetChannelBaseURL(channel.Type)
-	if channel.GetBaseURL() != "" {
-		baseURL = channel.GetBaseURL()
-	}
-	requestURL := fmt.Sprintf("%s/v1/chat/completions", baseURL)
-
-	key, _, apiErr := channel.GetNextEnabledKey()
-	if apiErr != nil {
-		return 0, nil, fmt.Errorf("failed to get channel key: %w", apiErr)
-	}
-	key = strings.TrimSpace(key)
-	headers, err := buildFetchModelsHeaders(channel, key)
-	if err != nil {
-		return 0, nil, sanitizeFetchModelsError(err, key)
-	}
-	headers.Set("Content-Type", "application/json")
-
-	ctx, cancel := context.WithTimeout(context.Background(), modelContextProbeTimeout)
-	defer cancel()
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, bytes.NewReader(payload))
-	if err != nil {
-		return 0, nil, sanitizeFetchModelsError(err, key)
-	}
-	for name, values := range headers {
-		for _, value := range values {
-			httpRequest.Header.Add(name, value)
-		}
-		if strings.EqualFold(name, "Host") {
-			httpRequest.Host = headers.Get(name)
-		}
-	}
-	setting := channel.GetSetting()
-	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
-	if err != nil {
-		return 0, nil, err
-	}
-	response, err := client.Do(httpRequest)
-	if err != nil {
-		return 0, nil, sanitizeAdvancedCustomRequestError(err, key, requestURL)
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, modelContextProbeMaxResponseBytes))
-	if err != nil {
-		return 0, nil, err
-	}
-	return response.StatusCode, body, nil
 }
 
 func sanitizeFetchModelsError(err error, key string) error {
