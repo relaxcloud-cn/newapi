@@ -7,14 +7,14 @@ import (
 )
 
 func recordUsageLogRawResponseBody(info *relaycommon.RelayInfo, body []byte) {
-	if info == nil || len(body) == 0 {
+	if !service.IsUsagePromptAuditEnabled() || info == nil || len(body) == 0 {
 		return
 	}
 	info.UsageLogRawResponseBody, info.UsageLogRawResponseBodyTruncated = service.CaptureUsagePromptAuditBytes(body)
 }
 
 func recordUsageLogSyntheticChatStreamResponse(info *relaycommon.RelayInfo, text string, lastEvent string) {
-	if info == nil || (text == "" && lastEvent == "") {
+	if !service.IsUsagePromptAuditEnabled() || info == nil || (text == "" && lastEvent == "") {
 		return
 	}
 	payload := map[string]interface{}{
@@ -39,7 +39,7 @@ func recordUsageLogSyntheticChatStreamResponse(info *relaycommon.RelayInfo, text
 }
 
 func recordUsageLogSyntheticResponsesStreamResponse(info *relaycommon.RelayInfo, text string, lastEvent string) {
-	if info == nil || (text == "" && lastEvent == "") {
+	if !service.IsUsagePromptAuditEnabled() || info == nil || (text == "" && lastEvent == "") {
 		return
 	}
 	payload := map[string]interface{}{

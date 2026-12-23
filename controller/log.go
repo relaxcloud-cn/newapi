@@ -143,6 +143,9 @@ func exportLogs(c *gin.Context, all bool) {
 
 	count := 0
 	writeLog := func(log *model.Log) error {
+		if log != nil && !service.IsUsagePromptAuditEnabled() {
+			log.Other = service.StripUsagePromptAuditOther(log.Other)
+		}
 		line, err := common.Marshal(log)
 		if err != nil {
 			return err
@@ -204,8 +207,18 @@ func GetLogByKey(c *gin.Context) {
 }
 
 func normalizeUsagePromptAuditLogs(logs []*model.Log) {
+	if !service.IsUsagePromptAuditEnabled() {
+		for _, log := range logs {
+			if log != nil {
+				log.Other = service.StripUsagePromptAuditOther(log.Other)
+			}
+		}
+		return
+	}
 	for _, log := range logs {
-		log.Other = service.NormalizeUsagePromptAuditOther(log.Other)
+		if log != nil {
+			log.Other = service.NormalizeUsagePromptAuditOther(log.Other)
+		}
 	}
 }
 

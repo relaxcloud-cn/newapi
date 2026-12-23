@@ -471,3 +471,33 @@ func assertAuditItemNamed(t *testing.T, items []UsagePromptAuditItem, source str
 	}
 	require.Failf(t, "missing audit item", "source=%s name=%s items=%+v", source, name, items)
 }
+
+func TestStripUsagePromptAuditOther(t *testing.T) {
+	assert.False(t, IsUsagePromptAuditEnabled())
+
+	// Preserves sibling fields and removes empty audit_info
+	rawOnlyPromptAudit := `{"billing_source":"wallet","model_ratio":37.5,"audit_info":{"prompt_audit":{"schema":"newapi_prompt_audit:v1","user_inputs":[{"source":"client_request","text":"huge prompt"}]}}}`
+	stripped := StripUsagePromptAuditOther(rawOnlyPromptAudit)
+	var m map[string]any
+	require.NoError(t, common.Unmarshal([]byte(stripped), &m))
+	assert.Equal(t, "wallet", m["billing_source"])
+	assert.Equal(t, 37.5, m["model_ratio"])
+	_, hasAuditInfo := m["audit_info"]
+	assert.False(t, hasAuditInfo)
+
+	// Preserves non-prompt_audit fields inside audit_info (e.g. management audit route)
+	rawMixedAudit := `{"billing_source":"wallet","audit_info":{"method":"PUT","route":"/api/channel/","prompt_audit":{"schema":"newapi_prompt_audit:v1"}}}`
+	strippedMixed := StripUsagePromptAuditOther(rawMixedAudit)
+	var m2 map[string]any
+	require.NoError(t, common.Unmarshal([]byte(strippedMixed), &m2))
+	ai, ok := m2["audit_info"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "PUT", ai["method"])
+	_, hasPrompt := ai["prompt_audit"]
+	assert.False(t, hasPrompt)
+
+	// Fast path when prompt_audit is not present
+	plain := `{"billing_source":"wallet"}`
+	assert.Equal(t, plain, StripUsagePromptAuditOther(plain))
+	assert.Equal(t, "", StripUsagePromptAuditOther(""))
+}

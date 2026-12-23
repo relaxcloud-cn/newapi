@@ -6,7 +6,7 @@ import (
 )
 
 func recordUsagePromptAuditResponseBody(info *relaycommon.RelayInfo, body []byte) {
-	if info == nil || len(body) == 0 {
+	if !service.IsUsagePromptAuditEnabled() || info == nil || len(body) == 0 {
 		return
 	}
 	info.UsageLogRawResponseBody, info.UsageLogRawResponseBodyTruncated = service.CaptureUsagePromptAuditBytes(body)

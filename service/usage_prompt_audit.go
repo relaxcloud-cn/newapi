@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -106,6 +107,39 @@ func InjectUsagePromptAudit(other *model.LogOther, relayInfo *relaycommon.RelayI
 		return
 	}
 	other.SetAudit(UsagePromptAuditOtherKey, audit)
+}
+
+func IsUsagePromptAuditEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_USAGE_PROMPT_AUDIT")), "true")
+}
+
+func StripUsagePromptAuditOther(other string) string {
+	if other == "" || !strings.Contains(other, UsagePromptAuditOtherKey) {
+		return other
+	}
+	var otherMap map[string]any
+	if err := common.Unmarshal([]byte(other), &otherMap); err != nil {
+		return other
+	}
+	auditInfo, exists := otherMap["audit_info"].(map[string]any)
+	if !exists {
+		return other
+	}
+	if _, hasPromptAudit := auditInfo[UsagePromptAuditOtherKey]; !hasPromptAudit {
+		return other
+	}
+	delete(auditInfo, UsagePromptAuditOtherKey)
+	if len(auditInfo) == 0 {
+		delete(otherMap, "audit_info")
+	}
+	if len(otherMap) == 0 {
+		return ""
+	}
+	stripped, err := common.Marshal(otherMap)
+	if err != nil {
+		return other
+	}
+	return string(stripped)
 }
 
 func NormalizeUsagePromptAuditOther(other string) string {
